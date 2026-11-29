@@ -1723,37 +1723,98 @@ fn reconnect_status(error: Option<&str>, attempt: u32) -> String {
     }
 }
 
-/// Pull decoded frames on the GTK main loop, latest-wins. The shown session
-/// paints them; every session keeps its latest for when its tab is shown.
+/// The newest decoded frame a relay thread is holding for the main loop.
+/// Latest-wins: an older frame still waiting is replaced, never queued.
+#[derive(Default)]
+struct FrameSlot {
+    latest: std::sync::Mutex<Option<Picture>>,
+    /// A wake-up is already scheduled on the main loop.
+    scheduled: std::sync::atomic::AtomicBool,
+    /// The worker ended; the main-loop side should unregister.
+    closed: std::sync::atomic::AtomicBool,
+}
+
+thread_local! {
+    /// Main-thread frame sinks by id. The relay thread only carries the id
+    /// across threads, so the `Rc` UI state never leaves the main thread.
+    static FRAME_SINKS: RefCell<std::collections::HashMap<u64, Rc<dyn Fn()>>> =
+        RefCell::new(std::collections::HashMap::new());
+    static NEXT_SINK: Cell<u64> = const { Cell::new(1) };
+}
+
+fn run_frame_sink(id: u64) {
+    let sink = FRAME_SINKS.with(|m| m.borrow().get(&id).cloned());
+    if let Some(sink) = sink {
+        sink();
+    }
+}
+
+/// Deliver decoded frames to the GTK main loop, latest-wins. The shown
+/// session paints them; every session keeps its latest for when its tab is
+/// shown.
+///
+/// Event-driven: a relay thread blocks on the worker's channel and wakes the
+/// main loop once per new frame. An idle stream costs no main-loop wake-ups,
+/// where a fixed 8 ms poll woke it ~125 times a second, each an expensive
+/// trip through the macOS event loop.
 fn poll_frames(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Picture>, generation: u64) {
-    glib::timeout_add_local(Duration::from_millis(8), move || {
-        if s.generation.get() != generation {
-            return glib::ControlFlow::Break;
-        }
-        let mut latest = None;
-        loop {
-            match rx.try_recv() {
-                Ok(f) => latest = Some(f),
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                // The worker ended; stop this per-session timer so it does not
-                // accumulate across reconnects.
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return glib::ControlFlow::Break
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    let slot = Arc::new(FrameSlot::default());
+    let id = NEXT_SINK.with(|n| {
+        let id = n.get();
+        n.set(id + 1);
+        id
+    });
+
+    let sink_slot = slot.clone();
+    let sink: Rc<dyn Fn()> = Rc::new(move || {
+        // Clear first: a frame that lands after this point schedules a new
+        // wake-up rather than being missed.
+        sink_slot.scheduled.store(false, Ordering::Release);
+        let stale = s.generation.get() != generation;
+        let picture = sink_slot.latest.lock().ok().and_then(|mut l| l.take());
+        if !stale {
+            if let Some(p) = picture {
+                // Geometry follows the frame that really paints, so the
+                // pointer never maps against a picture that is not on
+                // screen (a newer config, or a failed import).
+                if show_frame(&ui, &s, p.frame, p.view) {
+                    s.stream_size.set(p.stream);
+                    s.stream_view.set(p.view);
+                    s.stream_scale.set((p.scale_milli.max(1) as f32) / 1000.0);
                 }
             }
         }
-        if let Some(p) = latest {
-            // Geometry follows the frame that really paints, so the
-            // pointer never maps against a picture that is not on
-            // screen (a newer config, or a failed import).
-            if show_frame(&ui, &s, p.frame, p.view) {
-                s.stream_size.set(p.stream);
-                s.stream_view.set(p.view);
-                s.stream_scale.set((p.scale_milli.max(1) as f32) / 1000.0);
-            }
+        // The worker ended or a newer generation replaced this one: drop the
+        // sink so it does not accumulate across reconnects.
+        if stale || sink_slot.closed.load(Ordering::Acquire) {
+            FRAME_SINKS.with(|m| m.borrow_mut().remove(&id));
         }
-        glib::ControlFlow::Continue
     });
+    FRAME_SINKS.with(|m| m.borrow_mut().insert(id, sink));
+
+    let wake = move |slot: &FrameSlot| {
+        if !slot.scheduled.swap(true, Ordering::AcqRel) {
+            glib::MainContext::default().invoke(move || run_frame_sink(id));
+        }
+    };
+    std::thread::Builder::new()
+        .name("gliff-frames".into())
+        .spawn(move || {
+            while let Ok(picture) = rx.recv() {
+                if let Ok(mut latest) = slot.latest.lock() {
+                    *latest = Some(picture);
+                }
+                wake(&slot);
+            }
+            slot.closed.store(true, Ordering::Release);
+            // Force one last wake-up so the main loop unregisters the sink.
+            slot.scheduled.store(false, Ordering::Release);
+            wake(&slot);
+        })
+        .expect("spawn frame relay thread");
 }
 
 /// Show one frame on the video display; `false` when it could not be
