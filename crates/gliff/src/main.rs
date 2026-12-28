@@ -1747,13 +1747,47 @@ fn reconnect_status(error: Option<&str>, attempt: u32) -> String {
 
 /// The newest decoded frame a relay thread is holding for the main loop.
 /// Latest-wins: an older frame still waiting is replaced, never queued.
-#[derive(Default)]
-struct FrameSlot {
-    latest: std::sync::Mutex<Option<Picture>>,
+/// Keeping `scheduled` and `closed` under the same lock as `latest` avoids
+/// any wake-up loss between clearing `scheduled` and taking the frame.
+struct FrameSlot<T> {
+    latest: Option<T>,
     /// A wake-up is already scheduled on the main loop.
-    scheduled: std::sync::atomic::AtomicBool,
+    scheduled: bool,
     /// The worker ended; the main-loop side should unregister.
-    closed: std::sync::atomic::AtomicBool,
+    closed: bool,
+}
+
+impl<T> Default for FrameSlot<T> {
+    fn default() -> Self {
+        Self {
+            latest: None,
+            scheduled: false,
+            closed: false,
+        }
+    }
+}
+
+impl<T> FrameSlot<T> {
+    /// Store `value` (returning any unconsumed one so it drops outside the
+    /// lock) and report whether the caller must schedule a main-loop wake-up.
+    fn push(&mut self, value: T) -> (Option<T>, bool) {
+        let replaced = self.latest.replace(value);
+        let wake = !std::mem::replace(&mut self.scheduled, true);
+        (replaced, wake)
+    }
+
+    /// Mark the stream ended and report whether the caller must schedule a
+    /// wake-up so the main loop unregisters the sink.
+    fn close(&mut self) -> bool {
+        self.closed = true;
+        !std::mem::replace(&mut self.scheduled, true)
+    }
+
+    /// Clear the scheduled flag and take whatever is waiting.
+    fn take(&mut self) -> (Option<T>, bool) {
+        self.scheduled = false;
+        (self.latest.take(), self.closed)
+    }
 }
 
 thread_local! {
@@ -1780,10 +1814,9 @@ fn run_frame_sink(id: u64) {
 /// where a fixed 8 ms poll woke it ~125 times a second, each an expensive
 /// trip through the macOS event loop.
 fn poll_frames(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Picture>, generation: u64) {
-    use std::sync::atomic::Ordering;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
-    let slot = Arc::new(FrameSlot::default());
+    let slot = Arc::new(Mutex::new(FrameSlot::<Picture>::default()));
     let id = NEXT_SINK.with(|n| {
         let id = n.get();
         n.set(id + 1);
@@ -1792,11 +1825,11 @@ fn poll_frames(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Picture>, generation: u
 
     let sink_slot = slot.clone();
     let sink: Rc<dyn Fn()> = Rc::new(move || {
-        // Clear first: a frame that lands after this point schedules a new
-        // wake-up rather than being missed.
-        sink_slot.scheduled.store(false, Ordering::Release);
+        let (picture, closed) = sink_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let stale = s.generation.get() != generation;
-        let picture = sink_slot.latest.lock().ok().and_then(|mut l| l.take());
         if !stale {
             if let Some(p) = picture {
                 // Geometry follows the frame that really paints, so the
@@ -1811,30 +1844,31 @@ fn poll_frames(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Picture>, generation: u
         }
         // The worker ended or a newer generation replaced this one: drop the
         // sink so it does not accumulate across reconnects.
-        if stale || sink_slot.closed.load(Ordering::Acquire) {
+        if stale || closed {
             FRAME_SINKS.with(|m| m.borrow_mut().remove(&id));
         }
     });
     FRAME_SINKS.with(|m| m.borrow_mut().insert(id, sink));
 
-    let wake = move |slot: &FrameSlot| {
-        if !slot.scheduled.swap(true, Ordering::AcqRel) {
-            glib::MainContext::default().invoke(move || run_frame_sink(id));
-        }
-    };
     std::thread::Builder::new()
         .name("gliff-frames".into())
         .spawn(move || {
             while let Ok(picture) = rx.recv() {
-                if let Ok(mut latest) = slot.latest.lock() {
-                    *latest = Some(picture);
+                let (_replaced, wake) = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(picture);
+                if wake {
+                    glib::MainContext::default().invoke(move || run_frame_sink(id));
                 }
-                wake(&slot);
             }
-            slot.closed.store(true, Ordering::Release);
-            // Force one last wake-up so the main loop unregisters the sink.
-            slot.scheduled.store(false, Ordering::Release);
-            wake(&slot);
+            let wake = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .close();
+            if wake {
+                glib::MainContext::default().invoke(move || run_frame_sink(id));
+            }
         })
         .expect("spawn frame relay thread");
 }
@@ -3792,5 +3826,25 @@ mod trackpad_tests {
         assert!(sens);
         assert_eq!(icon, "audio-volume-muted-symbolic");
         assert!(tip.contains("Play"));
+    }
+
+    #[test]
+    fn frame_slot_coalesces_wakes_and_delivers_close() {
+        let mut slot = super::FrameSlot::default();
+        assert_eq!(slot.push(1), (None, true));
+        assert_eq!(slot.push(2), (Some(1), false));
+        assert_eq!(slot.push(3), (Some(2), false));
+        assert_eq!(slot.take(), (Some(3), false));
+
+        // After take, a new frame schedules a fresh wake-up.
+        assert_eq!(slot.push(4), (None, true));
+        // Close piggybacks on the pending wake-up rather than duplicating it.
+        assert!(!slot.close());
+        assert_eq!(slot.take(), (Some(4), true));
+
+        // Close while idle schedules a wake-up so the sink unregisters.
+        let mut idle = super::FrameSlot::<u32>::default();
+        assert!(idle.close());
+        assert_eq!(idle.take(), (None, true));
     }
 }
