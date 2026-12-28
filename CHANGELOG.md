@@ -1,6 +1,13 @@
 # Changelog
 
 Derived from [conventional commits](https://www.conventionalcommits.org).
+## v0.4.3 (2026-12-28)
+### Fixes
+- Fix fullscreen top-edge pointer blocking and header overlay ([f3f7688](https://github.com/teomurgi/mac-gliff/commit/f3f7688970551f70149fab619bc07fc89a7b573b))
+
+### Internal
+- Switch GitHub Actions runners from macos-15 to macos-latest ([23747b4](https://github.com/teomurgi/mac-gliff/commit/23747b43a8b0a0efb6ec6b2507d0713f1dd9662b))
+
 ## v0.4.2 (2026-12-28)
 ### Performance
 - Deliver frames to the main loop on arrival instead of an 8 ms poll (#7) ([dbcae44](https://github.com/teomurgi/mac-gliff/commit/dbcae442189a5e6bcb61a8e84857052f7a6640d6))
