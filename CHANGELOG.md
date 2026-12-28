@@ -1,6 +1,10 @@
 # Changelog
 
 Derived from [conventional commits](https://www.conventionalcommits.org).
+## v0.4.2 (2026-12-28)
+### Performance
+- Deliver frames to the main loop on arrival instead of an 8 ms poll (#7) ([dbcae44](https://github.com/teomurgi/mac-gliff/commit/dbcae442189a5e6bcb61a8e84857052f7a6640d6))
+
 ## v0.4.1 (2026-12-28)
 ### Fixes
 - Silence aborted eager clipboard mirrors and deduplicate text fetches ([670cfbb](https://github.com/teomurgi/mac-gliff/commit/670cfbbe0fc9c79e1f4715a49388236793fd93b6))
