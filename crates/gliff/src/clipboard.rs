@@ -263,7 +263,17 @@ impl Bridge {
                         )
                         .await;
                     let _ = result.send(r.as_ref().map(|_| ()).map_err(|e| e.to_string()));
-                    r.map(|_| ())
+                    // Eager background mirror fetches race with local offers (e.g.
+                    // on connect) and newer selections; a peer abort is expected
+                    // and must not surface as a user-facing paste error.
+                    match r {
+                        Ok(_) => Ok(()),
+                        Err(TransferError::Aborted) => {
+                            tracing::debug!(serial, "clipboard mirror fetch aborted by peer");
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
                 });
             return;
         }
@@ -305,7 +315,14 @@ impl Bridge {
                 Err(e) => Err(e),
             };
             let _ = result.send(r.as_ref().map(|_| ()).map_err(|e| e.to_string()));
-            r
+            match r {
+                Ok(()) => Ok(()),
+                Err(TransferError::Aborted) => {
+                    tracing::debug!(serial, "clipboard file mirror fetch aborted by peer");
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
         });
     }
 }
@@ -676,6 +693,39 @@ mod tests {
                 rx.recv().await.unwrap().0,
                 ClipboardMsg::Data { id: 4, .. }
             ));
+        });
+    }
+
+    #[test]
+    fn an_aborted_mirror_fetch_fails_the_caller_without_a_ui_error() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let (out, mut rx) = outbound_channel();
+            let (status_tx, status_rx) = std::sync::mpsc::channel();
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), status_tx);
+            let (sink, _sink_rx) = mpsc::channel(2);
+            let (result_tx, result_rx) = oneshot::channel();
+            bridge.on_ui(ToWorker::Fetch {
+                mime_type: "text/plain;charset=utf-8".into(),
+                serial: 1,
+                sink,
+                result: result_tx,
+            });
+            let req = rx.recv().await.unwrap();
+            let ClipboardMsg::Request { id, .. } = req.0 else {
+                panic!("expected clipboard request");
+            };
+            bridge.on_peer_msg(ClipboardMsg::Abort { id }, Bytes::new());
+            let res = tokio::time::timeout(std::time::Duration::from_secs(1), result_rx)
+                .await
+                .expect("fetch result did not arrive")
+                .unwrap();
+            assert!(res.is_err());
+            tokio::task::yield_now().await;
+            assert!(status_rx.try_recv().is_err());
         });
     }
 }

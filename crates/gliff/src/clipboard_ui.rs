@@ -25,8 +25,8 @@ use tokio::sync::mpsc::{Sender, UnboundedSender};
 use tokio::sync::oneshot;
 
 use gliff_proto::clipboard::{
-    forwardable_mimes, is_file_mime, local_mimes_for_offer, offers_files, parse_uri_list,
-    resolve_mime, CHUNK,
+    forwardable_mimes, is_file_mime, is_text_mime, local_mimes_for_offer, offers_files,
+    parse_uri_list, resolve_mime, CHUNK,
 };
 use gliff_proto::ClipboardFile;
 use gliff_transport::clipboard::files::{list_files, LocalFiles};
@@ -412,6 +412,14 @@ pub fn set_remote_offer(
     let Some(cb) = clipboard() else {
         return;
     };
+    // A newer offer (including an empty one) supersedes any fetch still in
+    // flight. Counted locally: server serials restart per bridge, so they
+    // can't be compared across sessions or reconnects.
+    let latest = LATEST_OFFER.with(|l| {
+        let next = l.get().wrapping_add(1);
+        l.set(next);
+        next
+    });
     let mimes = local_mimes_for_offer(&mime_types, !files.is_empty());
     if mimes.is_empty() {
         if holds_remote_offer(&cb) {
@@ -419,26 +427,42 @@ pub fn set_remote_offer(
         }
         return;
     }
-    // A newer offer that races this fetch simply sets its own content
-    // when it arrives; a superseded fetch is dropped. Counted locally:
-    // server serials restart per bridge, so they can't be compared across
-    // sessions or reconnects.
-    let latest = LATEST_OFFER.with(|l| {
-        let next = l.get().wrapping_add(1);
-        l.set(next);
-        next
-    });
     let tx = tx.clone();
     glib::spawn_future_local(async move {
         let mut providers = Vec::new();
+        // Server expands any text offer into all TEXT_MIMES; fetch once and
+        // share the bytes across flavours instead of fetching five times.
+        let mut text_bytes: Option<Option<glib::Bytes>> = None;
+        let mut file_failed = false;
         for mime in &mimes {
-            let Some(bytes) = fetch_mime(&tx, serial, mime.clone()).await else {
-                continue;
+            if LATEST_OFFER.with(|l| l.get()) != latest || !still_shown() {
+                return;
+            }
+            let bytes = if is_text_mime(mime) {
+                match &text_bytes {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let fetched = fetch_mime(&tx, serial, mime.clone())
+                            .await
+                            .map(|b| glib::Bytes::from_owned(b.to_vec()));
+                        text_bytes = Some(fetched.clone());
+                        fetched
+                    }
+                }
+            } else if is_file_mime(mime) && file_failed {
+                None
+            } else {
+                let fetched = fetch_mime(&tx, serial, mime.clone())
+                    .await
+                    .map(|b| glib::Bytes::from_owned(b.to_vec()));
+                if fetched.is_none() && is_file_mime(mime) {
+                    file_failed = true;
+                }
+                fetched
             };
-            providers.push(gdk::ContentProvider::for_bytes(
-                mime,
-                &glib::Bytes::from_owned(bytes.to_vec()),
-            ));
+            if let Some(bytes) = bytes {
+                providers.push(gdk::ContentProvider::for_bytes(mime, &bytes));
+            }
         }
         if providers.is_empty() {
             return;
