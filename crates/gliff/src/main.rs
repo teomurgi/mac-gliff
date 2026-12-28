@@ -3008,52 +3008,186 @@ fn install_fullscreen_bars(
     let top = gtk::Revealer::builder()
         .transition_type(gtk::RevealerTransitionType::SlideDown)
         .valign(gtk::Align::Start)
+        .visible(false)
         .build();
     overlay.add_overlay(&top);
 
+    // Hide the revealer completely once collapsed so it cannot linger as a
+    // mapped overlay over the video's top edge (issue #6).
     {
-        let (content, header) = (content.clone(), header.clone());
-        let (top, fullscreen_btn) = (top.clone(), fullscreen_btn.clone());
-        window.connect_fullscreened_notify(move |w| {
-            let full = w.is_fullscreen();
-            if fullscreen_btn.is_active() != full {
-                fullscreen_btn.set_active(full);
-            }
-            if full {
-                content.remove(&header);
-                top.set_child(Some(&header));
-            } else {
-                top.set_reveal_child(false);
-                top.set_child(None::<&gtk::Widget>);
-                content.prepend(&header);
+        let overlay = overlay.clone();
+        top.connect_child_revealed_notify(move |top| {
+            if !top.reveals_child() && !top.is_child_revealed() {
+                top.set_visible(false);
+                top.set_margin_top(0);
+                overlay.queue_draw();
             }
         });
     }
 
     const EDGE: f64 = 2.0;
     const LEAVE_MARGIN: f64 = 8.0;
+    // Require a short dwell at the top edge so clicking a remote top bar
+    // (e.g. Waybar) does not immediately pull the local header over it.
+    const REVEAL_DELAY: Duration = Duration::from_millis(400);
+
+    let reveal_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    #[cfg(target_os = "macos")]
+    let titlebar_sync: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    #[cfg(target_os = "macos")]
+    let macos_titlebar_shown = Rc::new(Cell::new(false));
+    let cancel_timer = |timer: &RefCell<Option<glib::SourceId>>| {
+        if let Some(id) = timer.borrow_mut().take() {
+            id.remove();
+        }
+    };
+    let pointer_on_header = {
+        let (window, top, header) = (window.clone(), top.clone(), header.clone());
+        Rc::new(move || {
+            WidgetExt::display(&window)
+                .default_seat()
+                .and_then(|s| s.pointer())
+                .and_then(|p| window.surface().and_then(|s| s.device_position(&p)))
+                .is_some_and(|(_, y, _)| {
+                    let top_y = top.margin_top() as f64;
+                    let bottom_y = top_y + header.height() as f64 + LEAVE_MARGIN;
+                    y >= top_y && y <= bottom_y
+                })
+        })
+    };
+    #[cfg(target_os = "macos")]
+    let apply_macos_titlebar = {
+        let (top, reveal_timer) = (top.clone(), reveal_timer.clone());
+        let (macos_titlebar_shown, pointer_on_header) =
+            (macos_titlebar_shown.clone(), pointer_on_header.clone());
+        let address_bar_in_use = address_bar_in_use.clone();
+        Rc::new(move |allow_pass_through: bool| {
+            let overlap = sync_fullscreen_titlebar(allow_pass_through);
+            let shown = overlap > 0;
+            let was_shown = macos_titlebar_shown.replace(shown);
+            if shown {
+                cancel_timer(&reveal_timer);
+                // Keep Gliff's header bar below macOS's native fullscreen
+                // titlebar so the two never overlap.
+                if overlap > top.margin_top() {
+                    top.set_margin_top(overlap);
+                }
+                if !top.reveals_child() {
+                    top.set_visible(true);
+                    top.set_reveal_child(true);
+                }
+            } else if was_shown
+                && top.reveals_child()
+                && !pointer_on_header()
+                && !address_bar_in_use()
+            {
+                top.set_reveal_child(false);
+            }
+        })
+    };
+
+    {
+        let (content, header) = (content.clone(), header.clone());
+        let (top, fullscreen_btn) = (top.clone(), fullscreen_btn.clone());
+        let reveal_timer = reveal_timer.clone();
+        #[cfg(target_os = "macos")]
+        let apply_macos_titlebar = apply_macos_titlebar.clone();
+        window.connect_fullscreened_notify(move |w| {
+            let full = w.is_fullscreen();
+            if fullscreen_btn.is_active() != full {
+                fullscreen_btn.set_active(full);
+            }
+            cancel_timer(&reveal_timer);
+            if full {
+                content.remove(&header);
+                top.set_margin_top(0);
+                top.set_visible(false);
+                top.set_child(Some(&header));
+                #[cfg(target_os = "macos")]
+                {
+                    cancel_timer(&titlebar_sync);
+                    apply_macos_titlebar(true);
+                    // AppKit attaches NSToolbarFullScreenWindow at the end of
+                    // the fullscreen transition and toggles its alphaValue
+                    // without resetting ignoresMouseEvents; keep them in sync.
+                    let w_weak = w.downgrade();
+                    let sync_cb = titlebar_sync.clone();
+                    let apply_cb = apply_macos_titlebar.clone();
+                    let id = glib::timeout_add_local(Duration::from_millis(100), move || {
+                        let keep = w_weak.upgrade().is_some_and(|w| w.is_fullscreen());
+                        apply_cb(keep);
+                        if keep {
+                            glib::ControlFlow::Continue
+                        } else {
+                            *sync_cb.borrow_mut() = None;
+                            glib::ControlFlow::Break
+                        }
+                    });
+                    *titlebar_sync.borrow_mut() = Some(id);
+                }
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    cancel_timer(&titlebar_sync);
+                    apply_macos_titlebar(false);
+                }
+                top.set_reveal_child(false);
+                top.set_margin_top(0);
+                top.set_visible(false);
+                top.set_child(None::<&gtk::Widget>);
+                content.prepend(&header);
+            }
+        });
+    }
+
     let motion = gtk::EventControllerMotion::new();
     {
         let (window, header, top) = (window.clone(), header.clone(), top.clone());
         let address_bar_in_use = address_bar_in_use.clone();
+        let reveal_timer = reveal_timer.clone();
+        #[cfg(target_os = "macos")]
+        let apply_macos_titlebar = apply_macos_titlebar.clone();
         motion.connect_motion(move |_, _, y| {
             if !window.is_fullscreen() {
                 return;
             }
+            #[cfg(target_os = "macos")]
+            if y <= 60.0 {
+                apply_macos_titlebar(true);
+            }
             if y <= EDGE {
-                top.set_reveal_child(true);
-            } else if top.reveals_child()
-                && y > header.height() as f64 + LEAVE_MARGIN
-                && !address_bar_in_use()
-            {
-                top.set_reveal_child(false);
+                if !top.reveals_child() && reveal_timer.borrow().is_none() {
+                    let (timer_cb, window_cb, top_cb) =
+                        (reveal_timer.clone(), window.clone(), top.clone());
+                    let id = glib::timeout_add_local_once(REVEAL_DELAY, move || {
+                        *timer_cb.borrow_mut() = None;
+                        if window_cb.is_fullscreen() {
+                            top_cb.set_visible(true);
+                            top_cb.set_reveal_child(true);
+                        }
+                    });
+                    *reveal_timer.borrow_mut() = Some(id);
+                }
+            } else {
+                cancel_timer(&reveal_timer);
+                let hide_y = top.margin_top() as f64 + header.height() as f64 + LEAVE_MARGIN;
+                if top.reveals_child() && y > hide_y && !address_bar_in_use() {
+                    top.set_reveal_child(false);
+                }
             }
         });
     }
     {
         let top = top.clone();
         let address_bar_in_use = address_bar_in_use.clone();
+        #[cfg(target_os = "macos")]
+        let macos_titlebar_shown = macos_titlebar_shown.clone();
         motion.connect_leave(move |_| {
+            cancel_timer(&reveal_timer);
+            #[cfg(target_os = "macos")]
+            if macos_titlebar_shown.get() {
+                return;
+            }
             if !address_bar_in_use() {
                 top.set_reveal_child(false);
             }
@@ -3064,21 +3198,154 @@ fn install_fullscreen_bars(
     // Keyboard dismissal (Escape, Enter) moves focus without a pointer
     // event; hide the header then, unless the pointer still rests on it.
     {
-        let (window, top, header) = (window.clone(), top.clone(), header.clone());
+        let (window, top) = (window.clone(), top.clone());
         window.clone().connect_focus_widget_notify(move |_| {
             if !window.is_fullscreen() || address_bar_in_use() {
                 return;
             }
-            let pointer_on_header = WidgetExt::display(&window)
-                .default_seat()
-                .and_then(|s| s.pointer())
-                .and_then(|p| window.surface().and_then(|s| s.device_position(&p)))
-                .is_some_and(|(_, y, _)| y <= header.height() as f64 + LEAVE_MARGIN);
-            if !pointer_on_header {
+            if !pointer_on_header() {
                 top.set_reveal_child(false);
             }
         });
     }
+}
+
+/// In native macOS fullscreen, AppKit keeps an invisible 32pt
+/// `NSToolbarFullScreenWindow` (`alpha == 0`, `ignoresMouseEvents == NO`)
+/// across the top edge of the window. Because it is not a `GdkMacosWindow`,
+/// GDK drops every mouse motion and click in `y = 0..31` — blocking any
+/// remote top bar (e.g. Omarchy's Waybar).
+///
+/// Syncs `ignoresMouseEvents` with the titlebar's visibility (pass-through
+/// while hidden, clickable when macOS reveals it) and returns how many points
+/// of the top of the GTK window are currently covered by the visible native
+/// titlebar (0 when hidden).
+#[cfg(target_os = "macos")]
+fn sync_fullscreen_titlebar(pass_through_when_hidden: bool) -> i32 {
+    use std::ffi::{c_char, c_void, CStr};
+    use std::mem::transmute;
+    type Id = *mut c_void;
+    type Sel = *const c_void;
+    type Msg = unsafe extern "C" fn(Id, Sel);
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NsPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NsSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NsRect {
+        origin: NsPoint,
+        size: NsSize,
+    }
+    #[link(name = "objc", kind = "dylib")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_msgSend(receiver: Id, sel: Sel);
+        #[cfg(target_arch = "x86_64")]
+        fn objc_msgSend_stret(out: *mut NsRect, receiver: Id, sel: Sel);
+        fn object_getClassName(obj: Id) -> *const c_char;
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+    let window_frame = |win: Id, sel_frame: Sel| -> NsRect {
+        // SAFETY: `frame` returns `NSRect` (4 × f64); on arm64 it returns
+        // directly in floating-point registers via `objc_msgSend`, while
+        // x86_64 uses `objc_msgSend_stret`.
+        unsafe {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let send_rect =
+                    transmute::<Msg, unsafe extern "C" fn(Id, Sel) -> NsRect>(objc_msgSend);
+                send_rect(win, sel_frame)
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut rect = NsRect {
+                    origin: NsPoint { x: 0.0, y: 0.0 },
+                    size: NsSize {
+                        width: 0.0,
+                        height: 0.0,
+                    },
+                };
+                objc_msgSend_stret(&mut rect, win, sel_frame);
+                rect
+            }
+        }
+    };
+    let mut overlap = 0i32;
+    // SAFETY: objc_msgSend is called through pointers matching each AppKit
+    // method's exact signature on live NSApplication / NSArray / NSWindow
+    // instances on the main thread; autoreleased objects are drained by the
+    // pool popped here.
+    unsafe {
+        let send_id = transmute::<Msg, unsafe extern "C" fn(Id, Sel) -> Id>(objc_msgSend);
+        let send_usize = transmute::<Msg, unsafe extern "C" fn(Id, Sel) -> usize>(objc_msgSend);
+        let send_idx = transmute::<Msg, unsafe extern "C" fn(Id, Sel, usize) -> Id>(objc_msgSend);
+        let send_f64 = transmute::<Msg, unsafe extern "C" fn(Id, Sel) -> f64>(objc_msgSend);
+        let send_i8 = transmute::<Msg, unsafe extern "C" fn(Id, Sel) -> i8>(objc_msgSend);
+        let send_set_bool = transmute::<Msg, unsafe extern "C" fn(Id, Sel, bool)>(objc_msgSend);
+
+        let pool = objc_autoreleasePoolPush();
+        let app = send_id(
+            objc_getClass(c"NSApplication".as_ptr()),
+            sel_registerName(c"sharedApplication".as_ptr()),
+        );
+        if !app.is_null() {
+            let wins = send_id(app, sel_registerName(c"windows".as_ptr()));
+            let count = send_usize(wins, sel_registerName(c"count".as_ptr()));
+            let sel_obj = sel_registerName(c"objectAtIndex:".as_ptr());
+            let sel_alpha = sel_registerName(c"alphaValue".as_ptr());
+            let sel_ignores = sel_registerName(c"ignoresMouseEvents".as_ptr());
+            let sel_set_ignores = sel_registerName(c"setIgnoresMouseEvents:".as_ptr());
+            let sel_frame = sel_registerName(c"frame".as_ptr());
+
+            let mut gdk_top: Option<f64> = None;
+            let mut toolbar_win: Option<Id> = None;
+            for i in 0..count {
+                let win = send_idx(wins, sel_obj, i);
+                if win.is_null() {
+                    continue;
+                }
+                let cls = CStr::from_ptr(object_getClassName(win)).to_string_lossy();
+                if cls.contains("GdkMacosWindow") {
+                    let f = window_frame(win, sel_frame);
+                    gdk_top = Some(f.origin.y + f.size.height);
+                } else if cls.contains("NSToolbarFullScreenWindow") {
+                    toolbar_win = Some(win);
+                }
+            }
+            if let Some(win) = toolbar_win {
+                let visible = send_f64(win, sel_alpha) >= 0.01;
+                let should_ignore = pass_through_when_hidden && !visible;
+                let currently_ignores = send_i8(win, sel_ignores) != 0;
+                if currently_ignores != should_ignore {
+                    send_set_bool(win, sel_set_ignores, should_ignore);
+                    tracing::debug!(
+                        ignores = should_ignore,
+                        "updated mouse pass-through on fullscreen titlebar"
+                    );
+                }
+                if pass_through_when_hidden && visible {
+                    let tb = window_frame(win, sel_frame);
+                    let covered = gdk_top
+                        .map_or(tb.size.height, |top| top - tb.origin.y)
+                        .clamp(0.0, 120.0);
+                    overlap = covered.round() as i32;
+                }
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+    }
+    overlap
 }
 
 /// Ask the server to match the window, once the size has settled for 200 ms
