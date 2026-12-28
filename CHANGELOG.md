@@ -1,6 +1,11 @@
 # Changelog
 
 Derived from [conventional commits](https://www.conventionalcommits.org).
+## v0.4.1 (2026-12-28)
+### Fixes
+- Silence aborted eager clipboard mirrors and deduplicate text fetches ([670cfbb](https://github.com/teomurgi/mac-gliff/commit/670cfbbe0fc9c79e1f4715a49388236793fd93b6))
+- Dim and tooltip the sound button when the server lacks audio ([9ddb127](https://github.com/teomurgi/mac-gliff/commit/9ddb1275d271e868863b52a3e1ac59aa7fa332c9))
+
 ## v0.4.0 (2026-11-23)
 ### Documentation
 - Tighten the changelog sections since v0.2.0 ([9e7d0bf](https://github.com/teomurgi/mac-gliff/commit/9e7d0bf0bbb84af721f23c84e01b7eee0e752c0b))
