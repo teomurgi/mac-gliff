@@ -220,6 +220,8 @@ struct Session {
     /// The server streams a dedicated headless output: its frames carry the
     /// compositor-drawn cursor, so the local pointer is hidden over the video.
     headless: Cell<bool>,
+    /// The connected server advertised `FEATURE_AUDIO` in `HelloAck`.
+    server_audio: Cell<bool>,
     /// Size of the stream the server is sending, from the last decoded frame.
     stream_size: Cell<(u32, u32)>,
     /// The full-quality fit size the stream is drawn into; equals the stream
@@ -265,6 +267,7 @@ impl Session {
             remembered: Cell::new(false),
             connected: Cell::new(false),
             headless: Cell::new(false),
+            server_audio: Cell::new(false),
             stream_size: Cell::new((0, 0)),
             stream_view: Cell::new((0, 0)),
             server_view: Cell::new((0, 0)),
@@ -1504,14 +1507,13 @@ fn move_tab(ui: &Rc<App>, dragged: &str, target: &str, after: bool) {
 /// it off; the choice is kept in the config.
 fn install_sound_button(ui: &Rc<App>) {
     let on = !ui.cli.no_audio && !Config::load(&ui.config_path).muted;
-    set_sound_icon(&ui.sound_btn, on);
     ui.sound_btn.set_active(on);
+    sync_sound_button(ui);
     let weak = Rc::downgrade(ui);
     ui.sound_btn.connect_toggled(move |btn| {
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        set_sound_icon(btn, btn.is_active());
         let mut config = Config::load(&ui.config_path);
         config.muted = !btn.is_active();
         save_config(&ui, &config);
@@ -1519,22 +1521,40 @@ fn install_sound_button(ui: &Rc<App>) {
     });
 }
 
-fn set_sound_icon(btn: &gtk::ToggleButton, on: bool) {
-    btn.set_icon_name(if on {
-        "audio-volume-high-symbolic"
+fn sound_button_state(on: bool, server_unsupported: bool) -> (bool, &'static str, &'static str) {
+    if server_unsupported {
+        (
+            false,
+            "audio-volume-muted-symbolic",
+            "Remote server does not support audio",
+        )
+    } else if on {
+        (
+            true,
+            "audio-volume-high-symbolic",
+            "Mute the remote's sound",
+        )
     } else {
-        "audio-volume-muted-symbolic"
-    });
-    btn.set_tooltip_text(Some(if on {
-        "Mute the remote's sound"
-    } else {
-        "Play the remote's sound"
-    }));
+        (
+            true,
+            "audio-volume-muted-symbolic",
+            "Play the remote's sound",
+        )
+    }
+}
+
+fn sync_sound_button(ui: &App) {
+    let unsupported = active(ui).is_some_and(|s| s.connected.get() && !s.server_audio.get());
+    let (sensitive, icon, tip) = sound_button_state(ui.sound_btn.is_active(), unsupported);
+    ui.sound_btn.set_sensitive(sensitive);
+    ui.sound_btn.set_icon_name(icon);
+    ui.sound_btn.set_tooltip_text(Some(tip));
 }
 
 /// Only the shown session plays sound, and only while the button is on;
 /// every other session's server stops capturing it.
 fn update_sound(ui: &App) {
+    sync_sound_button(ui);
     let on = ui.sound_btn.is_active();
     for s in ui.sessions.borrow().iter() {
         if let Some(tx) = s.input_tx.borrow().as_ref() {
@@ -1604,6 +1624,7 @@ fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
     // The frames carrying the painted-in cursor are gone; the local
     // pointer shows again until the reconnect says headless once more.
     s.headless.set(false);
+    s.server_audio.set(false);
     ui.transfers.clear_connection(s.conn.get());
     set_stats(ui, s, "");
     if is_active(ui, s) {
@@ -1612,6 +1633,7 @@ fn show_disconnected(ui: &Rc<App>, s: &Rc<Session>) {
         ui.gl.clear();
         ui.video.set_cursor(None);
         update_cursor_hidden(ui);
+        sync_sound_button(ui);
     }
 }
 
@@ -1831,10 +1853,12 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     view_height,
                     fps_cap,
                     headless,
+                    audio,
                 } => {
                     s.server_view.set((view_width, view_height));
                     s.fps_cap.set(fps_cap);
                     s.headless.set(headless);
+                    s.server_audio.set(audio);
                     s.resize_requested.set((0, 0));
                     s.last_error.borrow_mut().take();
                     s.retries.set(0);
@@ -1842,6 +1866,7 @@ fn poll_status(ui: Rc<App>, s: Rc<Session>, rx: Receiver<Status>, generation: u6
                     if !s.connected.replace(true) {
                         refresh_tabs(&ui);
                     }
+                    sync_sound_button(&ui);
                     set_status(&ui, &s, "");
                     // Visible before the first per-second stats arrive.
                     set_stats(&ui, &s, &video);
@@ -3688,5 +3713,23 @@ mod trackpad_tests {
         }
         #[cfg(target_os = "macos")]
         assert_eq!(&codes[3..7], [0x113, 0x114, 0x115, 0x116]);
+    }
+
+    #[test]
+    fn sound_button_dims_when_connected_server_lacks_audio() {
+        let (sens, icon, tip) = super::sound_button_state(true, true);
+        assert!(!sens);
+        assert_eq!(icon, "audio-volume-muted-symbolic");
+        assert!(tip.contains("does not support audio"));
+
+        let (sens, icon, tip) = super::sound_button_state(true, false);
+        assert!(sens);
+        assert_eq!(icon, "audio-volume-high-symbolic");
+        assert!(tip.contains("Mute"));
+
+        let (sens, icon, tip) = super::sound_button_state(false, false);
+        assert!(sens);
+        assert_eq!(icon, "audio-volume-muted-symbolic");
+        assert!(tip.contains("Play"));
     }
 }

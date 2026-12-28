@@ -75,6 +75,8 @@ pub enum Status {
         /// The server serves a dedicated headless output whose frames carry
         /// the compositor-drawn cursor, so the client hides its own pointer.
         headless: bool,
+        /// The server advertised [`FEATURE_AUDIO`] in `HelloAck`.
+        audio: bool,
     },
     Stats {
         fps: f32,
@@ -597,6 +599,7 @@ where
         view_height: cfg.view.1,
         fps_cap: cfg.fps_cap,
         headless,
+        audio: server_audio,
     });
     let decode_on = match (&decoder, &gpu) {
         #[cfg(target_os = "macos")]
@@ -957,6 +960,7 @@ where
                     view_height,
                     fps_cap,
                     headless,
+                    audio: server_audio,
                 });
             }
             ServerMsg::CursorShape {
