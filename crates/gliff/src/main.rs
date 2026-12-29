@@ -3051,13 +3051,14 @@ fn install_fullscreen_bars(
                 .is_some_and(|(_, y, _)| {
                     let top_y = top.margin_top() as f64;
                     let bottom_y = top_y + header.height() as f64 + LEAVE_MARGIN;
-                    y >= top_y && y <= bottom_y
+                    y >= top_y - 2.0 && y <= bottom_y
                 })
         })
     };
     #[cfg(target_os = "macos")]
     let apply_macos_titlebar = {
         let (top, reveal_timer) = (top.clone(), reveal_timer.clone());
+        let overlay_for_titlebar = overlay.clone();
         let (macos_titlebar_shown, pointer_on_header) =
             (macos_titlebar_shown.clone(), pointer_on_header.clone());
         let address_bar_in_use = address_bar_in_use.clone();
@@ -3067,21 +3068,38 @@ fn install_fullscreen_bars(
             let was_shown = macos_titlebar_shown.replace(shown);
             if shown {
                 cancel_timer(&reveal_timer);
-                // Keep Gliff's header bar below macOS's native fullscreen
-                // titlebar so the two never overlap.
-                if overlap > top.margin_top() {
+                // Keep Gliff's header bar docked directly below macOS's native
+                // fullscreen titlebar so the two never overlap.
+                if top.margin_top() != overlap {
                     top.set_margin_top(overlap);
                 }
                 if !top.reveals_child() {
                     top.set_visible(true);
                     top.set_reveal_child(true);
                 }
-            } else if was_shown
-                && top.reveals_child()
-                && !pointer_on_header()
-                && !address_bar_in_use()
-            {
-                top.set_reveal_child(false);
+            } else {
+                // Never leave Gliff's header bar floating detached below the
+                // top edge once macOS hides its native fullscreen titlebar.
+                if top.margin_top() != 0 {
+                    top.set_margin_top(0);
+                }
+                if top.reveals_child()
+                    && (was_shown || top.is_child_revealed())
+                    && !pointer_on_header()
+                    && !address_bar_in_use()
+                {
+                    top.set_reveal_child(false);
+                } else if !top.reveals_child()
+                    && !top.is_child_revealed()
+                    && top.is_visible()
+                    && top.height() <= 1
+                {
+                    // If a reveal animation was reversed before finishing,
+                    // notify::child-revealed never fires; hide it here so its
+                    // 1px bottom border cannot linger over the video.
+                    top.set_visible(false);
+                    overlay_for_titlebar.queue_draw();
+                }
             }
         })
     };
@@ -3108,8 +3126,9 @@ fn install_fullscreen_bars(
                     cancel_timer(&titlebar_sync);
                     apply_macos_titlebar(true);
                     // AppKit attaches NSToolbarFullScreenWindow at the end of
-                    // the fullscreen transition and toggles its alphaValue
-                    // without resetting ignoresMouseEvents; keep them in sync.
+                    // the fullscreen transition and hides it either by setting
+                    // alphaValue to 0 or sliding NSTitlebarContainerView out of
+                    // its contentView without toggling ignoresMouseEvents.
                     let w_weak = w.downgrade();
                     let sync_cb = titlebar_sync.clone();
                     let apply_cb = apply_macos_titlebar.clone();
@@ -3170,8 +3189,12 @@ fn install_fullscreen_bars(
                 }
             } else {
                 cancel_timer(&reveal_timer);
-                let hide_y = top.margin_top() as f64 + header.height() as f64 + LEAVE_MARGIN;
-                if top.reveals_child() && y > hide_y && !address_bar_in_use() {
+                let top_y = top.margin_top() as f64;
+                let hide_y = top_y + header.height() as f64 + LEAVE_MARGIN;
+                if top.reveals_child()
+                    && (y > hide_y || y < top_y - LEAVE_MARGIN)
+                    && !address_bar_in_use()
+                {
                     top.set_reveal_child(false);
                 }
             }
@@ -3293,6 +3316,7 @@ fn sync_fullscreen_titlebar(pass_through_when_hidden: bool) -> i32 {
         let send_f64 = transmute::<Msg, unsafe extern "C" fn(Id, Sel) -> f64>(objc_msgSend);
         let send_i8 = transmute::<Msg, unsafe extern "C" fn(Id, Sel) -> i8>(objc_msgSend);
         let send_set_bool = transmute::<Msg, unsafe extern "C" fn(Id, Sel, bool)>(objc_msgSend);
+        let send_set_isize = transmute::<Msg, unsafe extern "C" fn(Id, Sel, isize)>(objc_msgSend);
 
         let pool = objc_autoreleasePoolPush();
         let app = send_id(
@@ -3300,13 +3324,23 @@ fn sync_fullscreen_titlebar(pass_through_when_hidden: bool) -> i32 {
             sel_registerName(c"sharedApplication".as_ptr()),
         );
         if !app.is_null() {
+            const STYLE_FULLSCREEN: usize = 1 << 14;
+            const TITLEBAR_SEPARATOR_NONE: isize = 1;
             let wins = send_id(app, sel_registerName(c"windows".as_ptr()));
             let count = send_usize(wins, sel_registerName(c"count".as_ptr()));
             let sel_obj = sel_registerName(c"objectAtIndex:".as_ptr());
             let sel_alpha = sel_registerName(c"alphaValue".as_ptr());
+            let sel_is_visible = sel_registerName(c"isVisible".as_ptr());
+            let sel_style_mask = sel_registerName(c"styleMask".as_ptr());
             let sel_ignores = sel_registerName(c"ignoresMouseEvents".as_ptr());
             let sel_set_ignores = sel_registerName(c"setIgnoresMouseEvents:".as_ptr());
+            let sel_sep = sel_registerName(c"titlebarSeparatorStyle".as_ptr());
+            let sel_set_sep = sel_registerName(c"setTitlebarSeparatorStyle:".as_ptr());
             let sel_frame = sel_registerName(c"frame".as_ptr());
+            let sel_cv = sel_registerName(c"contentView".as_ptr());
+            let sel_subs = sel_registerName(c"subviews".as_ptr());
+            let sel_hidden = sel_registerName(c"isHidden".as_ptr());
+            let sel_count = sel_registerName(c"count".as_ptr());
 
             let mut gdk_top: Option<f64> = None;
             let mut toolbar_win: Option<Id> = None;
@@ -3316,15 +3350,62 @@ fn sync_fullscreen_titlebar(pass_through_when_hidden: bool) -> i32 {
                     continue;
                 }
                 let cls = CStr::from_ptr(object_getClassName(win)).to_string_lossy();
-                if cls.contains("GdkMacosWindow") {
+                if cls.contains("GdkMacosWindow")
+                    && (send_usize(win, sel_style_mask) & STYLE_FULLSCREEN) != 0
+                {
                     let f = window_frame(win, sel_frame);
                     gdk_top = Some(f.origin.y + f.size.height);
+                    if send_usize(win, sel_sep) != TITLEBAR_SEPARATOR_NONE as usize {
+                        send_set_isize(win, sel_set_sep, TITLEBAR_SEPARATOR_NONE);
+                    }
                 } else if cls.contains("NSToolbarFullScreenWindow") {
                     toolbar_win = Some(win);
+                    if send_usize(win, sel_sep) != TITLEBAR_SEPARATOR_NONE as usize {
+                        send_set_isize(win, sel_set_sep, TITLEBAR_SEPARATOR_NONE);
+                    }
                 }
             }
             if let Some(win) = toolbar_win {
-                let visible = send_f64(win, sel_alpha) >= 0.01;
+                // On notched displays AppKit hides NSToolbarFullScreenWindow by
+                // setting alphaValue = 0; on non-notched displays it keeps
+                // isVisible = YES and alphaValue = 1 while sliding
+                // NSTitlebarContainerView outside contentView's bounds (e.g.
+                // y = -32 inside a 32pt contentView). Check both.
+                let mut visible =
+                    send_i8(win, sel_is_visible) != 0 && send_f64(win, sel_alpha) >= 0.01;
+                if visible {
+                    let cv = send_id(win, sel_cv);
+                    if !cv.is_null() {
+                        let cv_f = window_frame(cv, sel_frame);
+                        if send_i8(cv, sel_hidden) != 0
+                            || send_f64(cv, sel_alpha) < 0.01
+                            || cv_f.size.height <= 0.5
+                        {
+                            visible = false;
+                        } else {
+                            let subs = send_id(cv, sel_subs);
+                            let sc = send_usize(subs, sel_count);
+                            for j in 0..sc {
+                                let sv = send_idx(subs, sel_obj, j);
+                                if sv.is_null() {
+                                    continue;
+                                }
+                                let sv_cls =
+                                    CStr::from_ptr(object_getClassName(sv)).to_string_lossy();
+                                if sv_cls.contains("NSTitlebarContainerView") {
+                                    let sv_f = window_frame(sv, sel_frame);
+                                    let lo = sv_f.origin.y.max(0.0);
+                                    let hi =
+                                        (sv_f.origin.y + sv_f.size.height).min(cv_f.size.height);
+                                    visible = send_i8(sv, sel_hidden) == 0
+                                        && send_f64(sv, sel_alpha) >= 0.01
+                                        && (hi - lo) > 0.5;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 let should_ignore = pass_through_when_hidden && !visible;
                 let currently_ignores = send_i8(win, sel_ignores) != 0;
                 if currently_ignores != should_ignore {
