@@ -1,6 +1,10 @@
 # Changelog
 
 Derived from [conventional commits](https://www.conventionalcommits.org).
+## v0.4.4 (2026-12-29)
+### Fixes
+- Detect hidden macOS fullscreen titlebar on non-notched displays ([f401e68](https://github.com/teomurgi/mac-gliff/commit/f401e689ef5f098d6c6cf702511556ace263530a))
+
 ## v0.4.3 (2026-12-28)
 ### Fixes
 - Fix fullscreen top-edge pointer blocking and header overlay ([f3f7688](https://github.com/teomurgi/mac-gliff/commit/f3f7688970551f70149fab619bc07fc89a7b573b))
